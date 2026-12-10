@@ -9,6 +9,16 @@ terraform {
       version = "~> 6.0"
     }
   }
+
+  # Bootstrap was first applied with local state, then migrated here (terraform init -migrate-state).
+  # The infra pipeline cannot read or write this key (its policy only allows envs/*).
+  backend "s3" {
+    bucket       = "newtechai-tfstate-522317846018-aps1"
+    key          = "bootstrap/terraform.tfstate"
+    region       = "ap-south-1"
+    encrypt      = true
+    use_lockfile = true
+  }
 }
 
 provider "aws" {
