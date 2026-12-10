@@ -1,0 +1,248 @@
+# Infra pipeline. Each env has two Terraform stages with separate state:
+#   envs/<env>/platform  VPC, private EKS, ECR, CodeBuild runners, bastion  -> GitHub-hosted runner
+#   envs/<env>/addons    LB controller, Argo CD, root app, namespaces       -> CodeBuild runner in the VPC
+#
+# - Pull request: fmt + validate everything, plan platform for dev/qa/prod. Nothing is created.
+# - Manual run (Actions > terraform > Run workflow): plan / apply / destroy one env.
+#   apply/destroy are manual on purpose so nothing costs money by accident.
+#   Add "Required reviewers" to the qa and prod GitHub Environments: one approval per run.
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "envs/**"
+      - "modules/**"
+      - "bootstrap/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, qa, prod]
+        required: true
+      action:
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+        required: true
+      stage:
+        type: choice
+        options: [all, platform, addons]
+        default: all
+        required: true
+      confirm:
+        description: "For destroy, type the environment name again"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ROLE_ARN: arn:aws:iam::522317846018:role/newtechai-github-terraform
+  TF_VERSION: 1.17.3
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - run: terraform fmt -check -recursive
+      - name: Validate all roots
+        run: |
+          for d in bootstrap envs/*/platform envs/*/addons; do
+            echo "::group::$d"
+            terraform -chdir=$d init -backend=false -input=false
+            terraform -chdir=$d validate
+            echo "::endgroup::"
+          done
+
+  plan-pr:
+    if: github.event_name == 'pull_request'
+    needs: checks
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, qa, prod]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Plan platform
+        run: |
+          D=envs/${{ matrix.environment }}/platform
+          terraform -chdir=$D init -input=false
+          terraform -chdir=$D plan -input=false -lock=false -no-color -out=tfplan
+          {
+            echo "### Plan: ${{ matrix.environment }}/platform"
+            echo '```'
+            terraform -chdir=$D show -no-color tfplan | tail -n 200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # One approval gate per run (GitHub Environment), plus destroy guard and a cluster probe.
+  gate:
+    if: github.event_name == 'workflow_dispatch'
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    outputs:
+      cluster_exists: ${{ steps.probe.outputs.exists }}
+    steps:
+      - name: Guard destroy
+        if: inputs.action == 'destroy' && inputs.confirm != inputs.environment
+        run: |
+          echo "To destroy, set 'confirm' to '${{ inputs.environment }}'."
+          exit 1
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: probe
+        run: |
+          if aws eks describe-cluster --name "newtechai-${{ inputs.environment }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------- plan / apply ----------------
+  platform-up:
+    if: inputs.action != 'destroy' && inputs.stage != 'addons'
+    needs: gate
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tf-${{ inputs.environment }}-platform
+      cancel-in-progress: false
+    env:
+      DIR: envs/${{ inputs.environment }}/platform
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir=$DIR init -input=false
+      - run: terraform -chdir=$DIR plan -input=false -out=tfplan
+      - if: inputs.action == 'apply'
+        run: terraform -chdir=$DIR apply -input=false tfplan
+
+  addons-up:
+    # Runs after platform-up, or alone when stage=addons. Needs the cluster (and its runner).
+    if: >-
+      always() && inputs.action != 'destroy' && inputs.stage != 'platform' &&
+      needs.gate.result == 'success' &&
+      (needs.platform-up.result == 'success' || needs.platform-up.result == 'skipped') &&
+      (needs.gate.outputs.cluster_exists == 'true' || inputs.action == 'apply')
+    needs: [gate, platform-up]
+    runs-on: codebuild-newtechai-${{ inputs.environment }}-tf-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    concurrency:
+      group: tf-${{ inputs.environment }}-addons
+      cancel-in-progress: false
+    env:
+      DIR: envs/${{ inputs.environment }}/addons
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir=$DIR init -input=false
+      - run: terraform -chdir=$DIR plan -input=false -out=tfplan
+      - if: inputs.action == 'apply'
+        run: terraform -chdir=$DIR apply -input=false tfplan
+
+  # ---------------- destroy (reverse order) ----------------
+  addons-down:
+    if: inputs.action == 'destroy' && inputs.stage != 'platform' && needs.gate.outputs.cluster_exists == 'true'
+    needs: gate
+    runs-on: codebuild-newtechai-${{ inputs.environment }}-tf-runner-${{ github.run_id }}-${{ github.run_attempt }}
+    concurrency:
+      group: tf-${{ inputs.environment }}-addons
+      cancel-in-progress: false
+    env:
+      DIR: envs/${{ inputs.environment }}/addons
+      CLUSTER: newtechai-${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/setup-kubectl@v5
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ALBs are created by the LB controller from Ingresses, not by Terraform.
+      # Remove the apps first so their ALBs are deleted, otherwise the VPC cannot be destroyed.
+      - name: Remove apps and their load balancers
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$AWS_REGION"
+          # Root app first (no finalizer), so it cannot recreate the child app.
+          kubectl -n argocd delete applications.argoproj.io "root-${{ inputs.environment }}" --ignore-not-found --wait=true --timeout=2m || true
+          kubectl -n argocd delete applications.argoproj.io --all --wait=true --timeout=5m || true
+          helm uninstall newtechai-app -n opt1-app --wait --timeout 5m || true
+          kubectl delete ingress --all -A --wait=true --timeout=5m || true
+          for i in $(seq 1 30); do
+            LBS=$(aws resourcegroupstaggingapi get-resources \
+              --resource-type-filters elasticloadbalancing:loadbalancer \
+              --tag-filters Key=elbv2.k8s.aws/cluster,Values="$CLUSTER" \
+              --query 'length(ResourceTagMappingList)' --output text)
+            [ "$LBS" = "0" ] && { echo "No ALBs left"; break; }
+            echo "Waiting for $LBS load balancer(s) to be deleted..."; sleep 10
+          done
+
+      - run: terraform -chdir=$DIR init -input=false
+      - run: terraform -chdir=$DIR destroy -input=false -auto-approve
+
+  platform-down:
+    if: >-
+      always() && inputs.action == 'destroy' && inputs.stage != 'addons' &&
+      needs.gate.result == 'success' &&
+      (needs.addons-down.result == 'success' || needs.addons-down.result == 'skipped')
+    needs: [gate, addons-down]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tf-${{ inputs.environment }}-platform
+      cancel-in-progress: false
+    env:
+      DIR: envs/${{ inputs.environment }}/platform
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir=$DIR init -input=false
+      - run: terraform -chdir=$DIR destroy -input=false -auto-approve
